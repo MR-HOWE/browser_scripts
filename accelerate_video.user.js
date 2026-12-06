@@ -5,9 +5,10 @@
 // @include     http://*
 // @include     https://*
 // @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @version      2026.10.18.2
+// @version      2026.12.06.3
 // @homepageURL  https://github.com/MR-HOWE/browser_scripts
 // @updateURL    https://raw.githubusercontent.com/MR-HOWE/browser_scripts/main/accelerate_video.user.js
 // @downloadURL  https://raw.githubusercontent.com/MR-HOWE/browser_scripts/main/accelerate_video.user.js
@@ -32,6 +33,9 @@
     let add_time = GM_getValue("add_time", 5);
     let page_video;
     let accelerating = false;
+    let shortcutsEnabled = true;
+    let toggleMenu;
+    const frameChannel = "golden-right/page-shortcuts";
 
     // 注册菜单命令
     GM_registerMenuCommand("⚙️ Golden Right Settings", showSettings);
@@ -186,30 +190,69 @@
         };
     }
 
-    function makeArray(arr) {
-        if (arr.item) {
-            var len = arr.length;
-            var array = [];
-            while (len--) {
-                array[len] = arr[len];
-            }
-            return array;
-        }
-        return Array.prototype.slice.call(arr);
-    }
     const init = () => {
+        window.addEventListener("message", syncFrame);
+        if (window === window.top) {
+            registerToggle();
+        } else {
+            window.parent.postMessage({ channel: frameChannel, request: true }, "*");
+        }
         window.addEventListener("keydown", rewindEvent, true);
         window.addEventListener("keyup", rewindUpEvent, true);
-        window.addEventListener("blur", () => { rewinding = false; });
+        window.addEventListener("blur", cancelKeys);
+        window.addEventListener("pagehide", cancelKeys);
         window.addEventListener("keydown", downEvent, true);
         window.addEventListener("keyup", upEvent, true);
     };
     let rewinding = false;
+    function cancelKeys() {
+        rewinding = false;
+        down_count = 0;
+        if (accelerating) {
+            page_video.playbackRate = normal_rate;
+            if (relativeEvent.shouldPrevent) relativeEvent.allow();
+            accelerating = false;
+        }
+        page_video = undefined;
+    }
+    function sendState(frame) {
+        frame.postMessage({ channel: frameChannel, enabled: shortcutsEnabled }, "*");
+    }
+    function setShortcuts(enabled) {
+        shortcutsEnabled = enabled;
+        if (!enabled) cancelKeys();
+        for (let i = 0; i < window.frames.length; i++) sendState(window.frames[i]);
+    }
+    function syncFrame(event) {
+        if (event.data?.channel !== frameChannel) return;
+        if (event.data.request === true) {
+            for (let i = 0; i < window.frames.length; i++) {
+                if (window.frames[i] === event.source) {
+                    sendState(event.source);
+                    break;
+                }
+            }
+        } else if (window !== window.top && event.source === window.parent &&
+                   typeof event.data.enabled === "boolean") {
+            setShortcuts(event.data.enabled);
+        }
+    }
+    function registerToggle() {
+        toggleMenu = GM_registerMenuCommand(
+            shortcutsEnabled ? "临时关闭本页视频快捷键" : "恢复本页视频快捷键",
+            () => {
+                setShortcuts(!shortcutsEnabled);
+                GM_unregisterMenuCommand(toggleMenu);
+                registerToggle();
+            }
+        );
+    }
     const stopRewindEvent = (e) => {
         e.preventDefault();
         e.stopImmediatePropagation();
     };
     const rewindEvent = (e) => {
+        if (!shortcutsEnabled) return;
         if (e.key !== "ArrowLeft" && e.keyCode !== 37) return;
         if (rewinding) {
             stopRewindEvent(e);
@@ -233,32 +276,28 @@
         stopRewindEvent(e);
     };
     const getPageVideo = () => {
-        console.log("Finding available Video Element...");
-        const allVideoElementArray = makeArray(
-            document.getElementsByTagName("video")
-        ).concat(makeArray(document.getElementsByTagName("bwp-video")));
-        console.log(allVideoElementArray);
-        const page_video = Array.prototype.find.call(
-            allVideoElementArray,
-            (e) => {
-                if (checkPageVideo(e)) return e;
-            }
-        );
+        const fullscreen = document.fullscreenElement;
+        let bestVideo;
+        let largestArea = 0;
+        for (const video of document.querySelectorAll("video, bwp-video")) {
+            if (!checkPageVideo(video) || (fullscreen && !fullscreen.contains(video))) continue;
 
-        if (page_video) {
-            console.log("Found the Video Element!");
-            return page_video;
-        } else {
-            console.log("找不到正在播放的Video Element");
+            const style = window.getComputedStyle(video);
+            if (style.visibility !== "visible" || style.opacity === "0") continue;
+            const rect = video.getBoundingClientRect();
+            const width = Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0);
+            const height = Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0);
+            const area = Math.max(0, width) * Math.max(0, height);
+            if (area > largestArea) {
+                bestVideo = video;
+                largestArea = area;
+            }
         }
+        if (bestVideo) console.log("本次控制的视频元素", bestVideo);
+        return bestVideo;
     };
-    const checkPageVideo = (v) => {
-        if (v) {
-            return v.isConnected && v.offsetWidth > 9 && !v.paused && !v.ended;
-        } else {
-            return false;
-        }
-    };
+    const checkPageVideo = (video) =>
+        video?.isConnected && video.offsetWidth > 9 && !video.paused && !video.ended;
     const relativeEvent = {
         _stopper: (e) => e.stopPropagation(),
         // 目前针对腾讯视频
@@ -283,9 +322,9 @@
         },
     };
     const downEvent = (e) => {
+        if (!shortcutsEnabled) return;
         if (e.keyCode !== 39) return;
-        if (down_count === 0 &&
-            !checkPageVideo(page_video) && !(page_video = getPageVideo())) return;
+        if (down_count === 0 && !(page_video = getPageVideo())) return;
         // 在 window 捕获阶段接管，阻止播放器快捷键和浏览器默认动作。
         e.preventDefault();
         e.stopImmediatePropagation();
