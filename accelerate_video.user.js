@@ -4,11 +4,12 @@
 // @namespace    http://tampermonkey.net/
 // @include     http://*
 // @include     https://*
+// @run-at       document-start
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @version      2026.12.06.3
+// @version      2026.12.21.3
 // @homepageURL  https://github.com/MR-HOWE/browser_scripts
 // @updateURL    https://raw.githubusercontent.com/MR-HOWE/browser_scripts/main/accelerate_video.user.js
 // @downloadURL  https://raw.githubusercontent.com/MR-HOWE/browser_scripts/main/accelerate_video.user.js
@@ -20,8 +21,7 @@
  * 原始来源：https://github.com/SkyJinXX/Golden-Right
  *
  * 修改者：Howe
- * 修改日期：2026-10-18
- * 修改内容：合并各网站的视频控制逻辑，修复短按快进误改播放速度及右键与网站快捷键冲突。
+ * 修改内容：合并各网站的视频控制逻辑，修复短按快进误改播放速度及右键与网站快捷键冲突。以及后续若干优化
  */
 
 (function () {
@@ -192,6 +192,17 @@
 
     const init = () => {
         window.addEventListener("message", syncFrame);
+        window.addEventListener("click", onPlayerClick, true);
+        window.addEventListener("fullscreenchange", () => {
+            const root = document.fullscreenElement;
+            if (!shortcutsEnabled || !root) return;
+            requestAnimationFrame(() => {
+                if (root !== document.fullscreenElement) return;
+                const video = root.matches(videoSelector) ? root :
+                    getPageVideo() || Array.from(root.querySelectorAll(videoSelector)).find(v => v.offsetWidth > 9);
+                if (video) restorePlayerFocus(video, root);
+            });
+        }, true);
         if (window === window.top) {
             registerToggle();
         } else {
@@ -204,6 +215,64 @@
         window.addEventListener("keydown", downEvent, true);
         window.addEventListener("keyup", upEvent, true);
     };
+    const videoSelector = "video, bwp-video";
+    const playerSelector = ".html5-video-player, .bpx-player-container, .video-js, .plyr, .dplayer, .art-video-player, xgplayer, .xgplayer";
+    const controlSelector = "button, [role=button], [tabindex], .bpx-player-ctrl-btn, .vjs-control, .ytp-button, [class*=fullscreen i]";
+    const editableSelector = "input, textarea, select, [role=slider], [role=textbox], [role=menu], [role=dialog]";
+
+    // 网页全屏没有 fullscreenElement。只处理播放器内或覆盖在视频上的控件。
+    function belongsToPlayer(control, video) {
+        const player = document.fullscreenElement || video.closest(playerSelector);
+        if (player?.contains(control) && player.contains(video)) return true;
+        let ancestor = video.parentElement;
+        while (ancestor && !ancestor.contains(control)) ancestor = ancestor.parentElement;
+        if (!ancestor || ancestor === document.body || ancestor === document.documentElement) return false;
+        const rect = video.getBoundingClientRect();
+        const box = control.getBoundingClientRect();
+        const x = box.left + box.width / 2;
+        const y = box.top + box.height / 2;
+        return rect.width > 9 && rect.height > 9 && control.contains(document.elementFromPoint(x, y)) &&
+            x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    }
+
+    function restorePlayerFocus(video, source) {
+        const active = document.activeElement;
+        if (!shortcutsEnabled || !video.isConnected || !active ||
+            active.isContentEditable || active.closest(editableSelector)) return;
+        if (active === document.body) {
+            if (!source) return;
+        } else if (active === video) {
+            // 浏览器原生控制栏的内部按钮也会被报告为 video。
+            if (!video.controls) return;
+            video.blur();
+        } else if (active !== source &&
+                   (!active.matches(controlSelector) || !belongsToPlayer(active, video))) {
+            return;
+        }
+        if (!video.hasAttribute("tabindex")) video.tabIndex = -1;
+        video.focus({ preventScroll: true });
+    }
+
+    function onPlayerClick(e) {
+        if (!shortcutsEnabled || e.button !== 0 || !e.detail ||
+            (e.pointerType && e.pointerType !== "mouse")) return;
+        const target = e.composedPath()[0];
+        if (target?.isContentEditable || target?.closest?.(editableSelector)) return;
+        if (target?.matches?.("video[controls]")) {
+            requestAnimationFrame(() => restorePlayerFocus(target, target));
+            return;
+        }
+        const control = target?.closest?.(controlSelector);
+        if (!control || control.matches(videoSelector)) return;
+        for (let root = control.parentElement; root && root !== document.body; root = root.parentElement) {
+            const videos = root.querySelectorAll(videoSelector);
+            if (!videos.length) continue;
+            const video = Array.from(videos).find(v => belongsToPlayer(control, v));
+            if (video) requestAnimationFrame(() => restorePlayerFocus(video, control));
+            return;
+        }
+    }
+
     let rewinding = false;
     function cancelKeys() {
         rewinding = false;
@@ -265,6 +334,7 @@
         const video = getPageVideo();
         if (!video || !Number.isFinite(video.currentTime)) return;
 
+        restorePlayerFocus(video);
         video.currentTime = Math.max(0, video.currentTime - 5);
         rewinding = true;
         stopRewindEvent(e);
@@ -279,7 +349,7 @@
         const fullscreen = document.fullscreenElement;
         let bestVideo;
         let largestArea = 0;
-        for (const video of document.querySelectorAll("video, bwp-video")) {
+        for (const video of document.querySelectorAll(videoSelector)) {
             if (!checkPageVideo(video) || (fullscreen && !fullscreen.contains(video))) continue;
 
             const style = window.getComputedStyle(video);
@@ -323,8 +393,12 @@
     };
     const downEvent = (e) => {
         if (!shortcutsEnabled) return;
-        if (e.keyCode !== 39) return;
-        if (down_count === 0 && !(page_video = getPageVideo())) return;
+        if (e.key !== "ArrowRight" && e.keyCode !== 39) return;
+        if (down_count === 0) {
+            page_video = getPageVideo();
+            if (!page_video) return;
+            restorePlayerFocus(page_video);
+        }
         // 在 window 捕获阶段接管，阻止播放器快捷键和浏览器默认动作。
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -344,7 +418,7 @@
         }
     };
     const upEvent = (e) => {
-        if (e.keyCode !== 39 || down_count === 0) return;
+        if ((e.key !== "ArrowRight" && e.keyCode !== 39) || down_count === 0) return;
         e.preventDefault();
         e.stopImmediatePropagation();
 
